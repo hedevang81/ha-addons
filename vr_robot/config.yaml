@@ -1,5 +1,5 @@
 name: VR-robot
-version: "1.0.2"
+version: "1.1.0"
 slug: vr_robot
 description: Giver Benjamin ekstra VR-tid i Metas Familiecenter, når familieappen beder om det, og sætter grænsen tilbage om natten.
 url: https://github.com/hedevang81/ha-addons

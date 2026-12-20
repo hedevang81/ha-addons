@@ -28,7 +28,6 @@ AFTALE = [int(OPT[k]) for k in NOEGLER]
 TC = f"https://familycenter.meta.com/accounts/{KONTO}/time_controls/?account_type=VR"
 DL = f"https://familycenter.meta.com/accounts/{KONTO}/screentime_daily_limits/?account_type=VR"
 STATE = "/data/state.json"
-NOVNC = "/usr/share/novnc"
 
 
 class LoginMangler(Exception):
@@ -293,62 +292,54 @@ async def h_login(req):
         except Exception:
             pass
     asyncio.create_task(aaben())
-    sti = (base + "/websockify").lstrip("/")
-    return side(req, f"""<p>Log ind på Meta i vinduet herunder (din egen konto – Familiecenter). Når du ser siden
-<b>Tidsstyring</b>, er du færdig: tryk <b>Opdater</b>. Robotten ser aldrig din adgangskode; den husker kun, at browseren er logget ind.</p>
-<iframe src="{base}/novnc/vnc.html?autoconnect=1&resize=scale&reconnect=1&path={sti}" style="width:100%;height:70vh;border:1px solid #ccc;border-radius:10px"></iframe>""")
+    return side(req, f"""<p>Log ind på Meta i billedet herunder (din egen konto). <b>Tryk</b> på billedet for at trykke på siden.
+Skriv tekst i feltet og tryk <b>Send</b> – den bliver skrevet dér, hvor markøren står på Metas side. Når du ser <b>Tidsstyring</b>, er du færdig: tryk <b>Opdater</b>.
+Det, du skriver, bliver kun sendt videre til Metas side; robotten gemmer det ikke.</p>
+<div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">
+<input id="t" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Tekst til feltet" style="flex:1;min-width:180px;padding:10px;font-size:16px;border-radius:10px;border:1px solid #999">
+<button onclick="tast()">Send</button><button class="s" onclick="tryk('Enter')">Enter</button>
+<button class="s" onclick="tryk('Tab')">Tab</button><button class="s" onclick="tryk('Backspace')">⌫</button>
+<label style="align-self:center"><input type="checkbox" id="skjul"> Skjul (adgangskode)</label></div>
+<img id="s" style="width:100%;border:1px solid #ccc;border-radius:10px;cursor:pointer" alt="Metas side">
+<script>
+const B="{base}";
+document.getElementById('skjul').onchange=e=>document.getElementById('t').type=e.target.checked?'password':'text';
+async function post(u,d){{await fetch(B+u,{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify(d)}});setTimeout(hent,400);}}
+async function tast(){{const f=document.getElementById('t');await post('/tast',{{tekst:f.value}});f.value='';}}
+function tryk(k){{post('/tast',{{tast:k}});}}
+document.getElementById('s').onclick=e=>{{const r=e.target.getBoundingClientRect();post('/klik',{{x:(e.clientX-r.left)/r.width,y:(e.clientY-r.top)/r.height}});}};
+function hent(){{document.getElementById('s').src=B+'/skaerm.jpg?'+Date.now();}}
+hent();setInterval(hent,1500);
+</script>""")
+
+
+async def h_skaerm(req):
+    try:
+        b = await robot.page.screenshot(type="jpeg", quality=60)
+    except Exception:
+        b = b""
+    return web.Response(body=b, content_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+async def h_klik(req):
+    d = await req.json()
+    vp = robot.page.viewport_size or {"width": 1240, "height": 860}
+    await robot.page.mouse.click(float(d["x"]) * vp["width"], float(d["y"]) * vp["height"])
+    return web.Response(text="ok")
+
+
+async def h_tast(req):
+    d = await req.json()
+    if d.get("tast") in ("Enter", "Tab", "Backspace"):
+        await robot.page.keyboard.press(d["tast"])
+    elif d.get("tekst"):
+        await robot.page.keyboard.type(str(d["tekst"])[:200], delay=30)
+    return web.Response(text="ok")
 
 
 async def h_nulstil(req):
     asyncio.create_task(robot.koer_sikkert(robot.nulstil))
     raise web.HTTPFound((req.headers.get("X-Ingress-Path", "") or "") + "/")
-
-
-async def h_diag(req):
-    ud = []
-    try:
-        r, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 5900), 5)
-        ud.append("banner: " + repr(await asyncio.wait_for(r.read(32), 5)))
-        w.close()
-    except Exception as e:
-        ud.append(f"vnc-fejl: {type(e).__name__}: {e}")
-    try:
-        ud.append(open("/tmp/x11vnc.log").read()[-3000:])
-    except Exception as e:
-        ud.append(f"ingen x11vnc-log: {e}")
-    return web.Response(text="\n".join(ud))
-
-
-async def h_ws(req):
-    ws = web.WebSocketResponse(protocols=("binary",), max_msg_size=0)
-    await ws.prepare(req)
-    try:
-        r, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 5900), 5)
-    except Exception as e:
-        robot.noter(f"VNC kunne ikke nås: {e}")
-        await ws.close()
-        return ws
-
-    async def til_ws():
-        try:
-            while True:
-                d = await r.read(65536)
-                if not d:
-                    break
-                await ws.send_bytes(d)
-        except Exception as e:
-            robot.noter(f"VNC→browser stoppede: {e}")
-
-    t = asyncio.create_task(til_ws())
-    async for m in ws:
-        if m.type == aiohttp.WSMsgType.BINARY:
-            w.write(m.data)
-            await w.drain()
-        elif m.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
-            break
-    t.cancel()
-    w.close()
-    return ws
 
 
 async def main():
@@ -357,9 +348,9 @@ async def main():
     app.router.add_get("/", h_forside)
     app.router.add_get("/login", h_login)
     app.router.add_post("/nulstil", h_nulstil)
-    app.router.add_get("/websockify", h_ws)
-    app.router.add_get("/diag", h_diag)
-    app.router.add_static("/novnc", NOVNC)
+    app.router.add_get("/skaerm.jpg", h_skaerm)
+    app.router.add_post("/klik", h_klik)
+    app.router.add_post("/tast", h_tast)
     run = web.AppRunner(app)
     await run.setup()
     await web.TCPSite(run, "0.0.0.0", 8099).start()
