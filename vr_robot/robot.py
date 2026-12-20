@@ -1,0 +1,350 @@
+"""VR-robot: ændrer Benjamins daglige VR-tidsgrænse i Metas Familiecenter.
+
+Henter ordrer fra familieappen (vr-api.php) hvert 20. sekund og udfører dem i en rigtig
+browser med et vedvarende login. Kl. 00.05 sætter den grænsen tilbage til aftalen.
+Login sker kun ved, at Kim selv logger ind i browservinduet under "VR-robot" i Home Assistant.
+"""
+import asyncio
+import datetime as dt
+import html
+import json
+import os
+import traceback
+from zoneinfo import ZoneInfo
+
+import aiohttp
+from aiohttp import web
+from playwright.async_api import async_playwright, TimeoutError as PwTimeout
+
+TZ = ZoneInfo("Europe/Copenhagen")
+OPT = json.load(open("/data/options.json"))
+APP = OPT["app_url"]
+KEY = OPT.get("robot_key", "")
+KONTO = str(OPT.get("meta_konto_id", "")).strip()
+# Pythons ugedage: 0 = mandag
+NOEGLER = ["mandag", "tirsdag", "onsdag", "torsdag", "fredag", "loerdag", "soendag"]
+DAGNAVN = ["Mandag", "Tirsdag", "Onsdag", "Torsdag", "Fredag", "Lørdag", "Søndag"]
+AFTALE = [int(OPT[k]) for k in NOEGLER]
+TC = f"https://familycenter.meta.com/accounts/{KONTO}/time_controls/?account_type=VR"
+DL = f"https://familycenter.meta.com/accounts/{KONTO}/screentime_daily_limits/?account_type=VR"
+STATE = "/data/state.json"
+NOVNC = "/usr/share/novnc"
+
+
+class LoginMangler(Exception):
+    pass
+
+
+def nu():
+    return dt.datetime.now(TZ)
+
+
+def load_state():
+    try:
+        s = json.load(open(STATE))
+    except Exception:
+        s = {}
+    if s.get("dato") != nu().date().isoformat():
+        s = {"dato": nu().date().isoformat(), "ekstra": 0, "rest": False, "nulstillet": s.get("nulstillet", "")}
+    return s
+
+
+def save_state(s):
+    json.dump(s, open(STATE, "w"))
+
+
+def etiket(minutter: int) -> str:
+    """Minutter → teksten i Metas liste, fx 90 → '1 time 30 minutter'."""
+    m = max(15, min(int(round(minutter / 15) * 15), 23 * 60 + 45))
+    t, r = divmod(m, 60)
+    dele = []
+    if t:
+        dele.append("1 time" if t == 1 else f"{t} timer")
+    if r:
+        dele.append(f"{r} minutter")
+    return " ".join(dele)
+
+
+class Robot:
+    def __init__(self):
+        self.ctx = None
+        self.page = None
+        self.laas = asyncio.Lock()
+        self.status = "starter"
+        self.tekst = ""
+        self.log = []
+
+    def noter(self, t):
+        self.log.append(f"{nu():%d/%m %H.%M.%S} {t}")
+        self.log = self.log[-60:]
+        print(t, flush=True)
+
+    async def start(self):
+        pw = await async_playwright().start()
+        self.ctx = await pw.chromium.launch_persistent_context(
+            "/data/profil", headless=False, locale="da-DK", timezone_id="Europe/Copenhagen",
+            viewport={"width": 1240, "height": 860}, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        self.page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
+        self.page.set_default_timeout(20000)
+
+    # ---------- hjælpere på Metas side ----------
+    async def cookies_og_konto(self):
+        p = self.page
+        for _ in range(3):
+            knap = p.get_by_text("Afvis valgfrie cookies", exact=True)
+            if await knap.count() and await knap.first.is_visible():
+                await knap.first.click()
+                await p.wait_for_timeout(1500)
+            fortsaet = p.get_by_text("Fortsæt som", exact=False)
+            if "auth.meta.com" in p.url and await fortsaet.count() and await fortsaet.first.is_visible():
+                await fortsaet.first.click()
+                await p.wait_for_timeout(4000)
+                continue
+            break
+
+    async def til_tidsstyring(self):
+        p = self.page
+        await p.goto(TC, wait_until="domcontentloaded")
+        await p.wait_for_timeout(2500)
+        await self.cookies_og_konto()
+        if "/time_controls/" not in p.url:
+            await p.goto(TC, wait_until="domcontentloaded")
+            await p.wait_for_timeout(2500)
+        if "/time_controls/" not in p.url or not await p.get_by_text("Daglig tidsgrænse for brug af VR").count():
+            raise LoginMangler("Robotten er ikke logget ind på Meta.")
+
+    async def vr_kontakt(self):
+        k = self.page.locator('input[role="switch"]').first
+        await k.wait_for(state="attached")
+        return k
+
+    async def saet_kontakt(self, til: bool):
+        await self.til_tidsstyring()
+        k = await self.vr_kontakt()
+        if await k.is_checked() == til:
+            return
+        await k.click(force=True)
+        for _ in range(20):
+            await self.page.wait_for_timeout(500)
+            if await k.is_checked() == til:
+                break
+        # tjek, at Meta har gemt det
+        await self.til_tidsstyring()
+        if await (await self.vr_kontakt()).is_checked() != til:
+            raise RuntimeError("Meta gemte ikke ændringen af kontakten.")
+
+    async def saet_graenser(self, minutter: list):
+        p = self.page
+        await self.til_tidsstyring()
+        await p.goto(DL, wait_until="domcontentloaded")
+        dlg = p.get_by_role("dialog")
+        await dlg.wait_for()
+        await p.wait_for_timeout(1000)
+        tilpas = dlg.get_by_text("Tilpas dage", exact=True)
+        radio = dlg.locator('input[type="radio"]').nth(1)
+        if not await radio.is_checked():
+            await tilpas.click()
+            await p.wait_for_timeout(800)
+        aendret = False
+        for i, navn in enumerate(DAGNAVN):
+            oensket = etiket(minutter[i])
+            cb = dlg.get_by_role("combobox").filter(has_text=navn).first
+            linjer = [x.strip() for x in (await cb.inner_text()).split("\n") if x.strip()]
+            if len(linjer) > 1 and linjer[1] == oensket:
+                continue
+            await cb.scroll_into_view_if_needed()
+            await cb.click()
+            await p.wait_for_timeout(600)
+            valg = p.get_by_role("option", name=oensket, exact=True).locator("visible=true").first
+            await valg.scroll_into_view_if_needed()
+            await valg.click()
+            await p.wait_for_timeout(400)
+            linjer = [x.strip() for x in (await cb.inner_text()).split("\n") if x.strip()]
+            if len(linjer) < 2 or linjer[1] != oensket:
+                raise RuntimeError(f"Kunne ikke vælge {oensket} for {navn}.")
+            aendret = True
+        if aendret:
+            await dlg.get_by_role("button", name="Indstil").click()
+            await p.wait_for_url("**/time_controls/**", timeout=30000)
+            await p.wait_for_timeout(1500)
+        else:
+            await p.goto(TC, wait_until="domcontentloaded")
+
+    # ---------- ordrer ----------
+    async def udfoer(self, ordre: dict):
+        s = load_state()
+        dag = nu().weekday()
+        if ordre["type"] == "ekstra":
+            s["ekstra"] += int(ordre["min"])
+            graenser = list(AFTALE)
+            graenser[dag] = AFTALE[dag] + s["ekstra"]
+            await self.saet_graenser(graenser)
+            if not s["rest"]:
+                await self.saet_kontakt(True)
+        elif ordre["type"] == "rest":
+            await self.saet_kontakt(False)
+            s["rest"] = True
+        elif ordre["type"] == "nulstil":
+            await self.nulstil()
+            s = load_state()
+        save_state(s)
+
+    async def nulstil(self):
+        await self.saet_graenser(list(AFTALE))
+        await self.saet_kontakt(True)
+        s = load_state()
+        s.update({"ekstra": 0, "rest": False, "nulstillet": nu().date().isoformat()})
+        save_state(s)
+        self.noter("Grænsen er sat tilbage til aftalen.")
+
+    async def koer_sikkert(self, fn, *a):
+        async with self.laas:
+            try:
+                await fn(*a)
+                self.status, self.tekst = "ok", ""
+                return True, ""
+            except LoginMangler as e:
+                self.status, self.tekst = "login", str(e)
+                self.noter(str(e))
+                return False, "Robotten skal logges ind på Meta igen (Home Assistant → VR-robot)."
+            except (PwTimeout, Exception) as e:
+                self.status, self.tekst = "fejl", f"{type(e).__name__}: {e}"[:180]
+                self.noter("Fejl: " + traceback.format_exc()[-600:])
+                return False, "Metas side svarede ikke som ventet. Brug VR-knappen til Familiecenter."
+
+    # ---------- løkker ----------
+    async def poll(self):
+        resultat = None
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as http:
+            while True:
+                try:
+                    s = load_state()
+                    body = {"status": self.status, "tekst": self.tekst, "i_dag": {"ekstra": s["ekstra"], "rest": s["rest"]}}
+                    if resultat:
+                        body["resultat"] = resultat
+                    async with http.post(APP, json=body, headers={"X-Robot-Key": KEY}) as r:
+                        svar = await r.json(content_type=None)
+                        if r.status == 403:
+                            self.status, self.tekst = "fejl", "Forkert robot-nøgle"
+                    resultat = None
+                    ordre = (svar or {}).get("ordre")
+                    if ordre:
+                        self.noter(f"Ordre: {ordre}")
+                        ok, fejl = await self.koer_sikkert(self.udfoer, ordre)
+                        resultat = {"id": ordre["id"], "ok": ok, "fejl": fejl}
+                        continue
+                except Exception as e:
+                    self.noter(f"Kunne ikke nå familieappen: {e}")
+                await asyncio.sleep(20)
+
+    async def nat(self):
+        while True:
+            t = nu()
+            s = load_state()
+            if (t.hour, t.minute) >= (0, 5) and s.get("nulstillet") != t.date().isoformat():
+                ok, _ = await self.koer_sikkert(self.nulstil)
+                if not ok:
+                    await asyncio.sleep(600)
+                    continue
+            await asyncio.sleep(60)
+
+    async def tjek(self):
+        """Ved start og hver 6. time: er vi stadig logget ind?"""
+        while True:
+            await self.koer_sikkert(self.til_tidsstyring)
+            await asyncio.sleep(6 * 3600)
+
+
+robot = Robot()
+
+
+# ---------- side i Home Assistant (ingress) ----------
+def side(req, indhold):
+    base = req.headers.get("X-Ingress-Path", "")
+    return web.Response(content_type="text/html", text=f"""<!doctype html><html lang="da"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>VR-robot</title>
+<style>body{{font-family:system-ui;margin:20px;max-width:760px}}a.k,button{{display:inline-block;padding:10px 14px;margin:4px 6px 4px 0;border-radius:10px;border:1px solid #2f6fdf;background:#2f6fdf;color:#fff;text-decoration:none;font-size:15px;cursor:pointer}}
+.s{{background:#fff;color:#2f6fdf}}pre{{background:#f3f4f6;padding:10px;font-size:12px;white-space:pre-wrap}}</style></head><body>
+<h1>🥽 VR-robot</h1>{indhold}
+<p><a class="k" href="{base}/login">Log ind på Meta</a> <a class="k s" href="{base}/">Opdater</a>
+<form method="post" action="{base}/nulstil" style="display:inline"><button class="s">Sæt tilbage til aftalen nu</button></form></p>
+</body></html>""")
+
+
+async def h_forside(req):
+    s = load_state()
+    mangler = [n for n, v in (("robot_key", KEY), ("meta_konto_id", KONTO)) if not v]
+    farve = {"ok": "🟢 Klar", "login": "⚠️ Skal logges ind på Meta", "fejl": "⚠️ Fejl", "starter": "⏳ Starter"}.get(robot.status, robot.status)
+    aftale = ", ".join(f"{DAGNAVN[i][:3]} {etiket(m)}" for i, m in enumerate(AFTALE))
+    x = f"<p><b>Status:</b> {farve} {html.escape(robot.tekst)}</p>"
+    if mangler:
+        x += f"<p>⚠️ Udfyld under Konfiguration: <b>{', '.join(mangler)}</b>, og genstart.</p>"
+    x += f"<p><b>Aftalen:</b> {html.escape(aftale)}<br><b>I dag:</b> {s['ekstra']} min ekstra{' · fri resten af dagen' if s['rest'] else ''}</p>"
+    x += "<details><summary>Log</summary><pre>" + html.escape("\n".join(reversed(robot.log))) + "</pre></details>"
+    return side(req, x)
+
+
+async def h_login(req):
+    base = req.headers.get("X-Ingress-Path", "")
+    async def aaben():
+        try:
+            async with robot.laas:
+                await robot.page.goto(TC, wait_until="domcontentloaded")
+        except Exception:
+            pass
+    asyncio.create_task(aaben())
+    sti = (base + "/websockify").lstrip("/")
+    return side(req, f"""<p>Log ind på Meta i vinduet herunder (din egen konto – Familiecenter). Når du ser siden
+<b>Tidsstyring</b>, er du færdig: tryk <b>Opdater</b>. Robotten ser aldrig din adgangskode; den husker kun, at browseren er logget ind.</p>
+<iframe src="{base}/novnc/vnc.html?autoconnect=1&resize=scale&reconnect=1&path={sti}" style="width:100%;height:70vh;border:1px solid #ccc;border-radius:10px"></iframe>""")
+
+
+async def h_nulstil(req):
+    asyncio.create_task(robot.koer_sikkert(robot.nulstil))
+    raise web.HTTPFound((req.headers.get("X-Ingress-Path", "") or "") + "/")
+
+
+async def h_ws(req):
+    ws = web.WebSocketResponse(protocols=("binary",), max_msg_size=0)
+    await ws.prepare(req)
+    r, w = await asyncio.open_connection("127.0.0.1", 5900)
+
+    async def til_ws():
+        while True:
+            d = await r.read(65536)
+            if not d:
+                break
+            await ws.send_bytes(d)
+
+    t = asyncio.create_task(til_ws())
+    async for m in ws:
+        if m.type == aiohttp.WSMsgType.BINARY:
+            w.write(m.data)
+            await w.drain()
+        elif m.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.ERROR):
+            break
+    t.cancel()
+    w.close()
+    return ws
+
+
+async def main():
+    await robot.start()
+    app = web.Application()
+    app.router.add_get("/", h_forside)
+    app.router.add_get("/login", h_login)
+    app.router.add_post("/nulstil", h_nulstil)
+    app.router.add_get("/websockify", h_ws)
+    app.router.add_static("/novnc", NOVNC)
+    run = web.AppRunner(app)
+    await run.setup()
+    await web.TCPSite(run, "0.0.0.0", 8099).start()
+    robot.noter("VR-robotten er startet.")
+    if KEY and KONTO:
+        await asyncio.gather(robot.poll(), robot.nat(), robot.tjek())
+    else:
+        robot.status, robot.tekst = "fejl", "Mangler robot_key eller meta_konto_id."
+        await asyncio.Event().wait()
+
+
+asyncio.run(main())

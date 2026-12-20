@@ -1,0 +1,36 @@
+name: VR-robot
+version: "1.0.0"
+slug: vr_robot
+description: Giver Benjamin ekstra VR-tid i Metas Familiecenter, når familieappen beder om det, og sætter grænsen tilbage om natten.
+url: https://github.com/hedevang81/ha-addons
+arch:
+  - amd64
+init: false
+startup: application
+boot: auto
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:virtual-reality
+panel_title: VR-robot
+options:
+  app_url: "https://ha.replikapartyband.dk/vr-api.php"
+  robot_key: ""
+  meta_konto_id: ""
+  mandag: 60
+  tirsdag: 60
+  onsdag: 60
+  torsdag: 60
+  fredag: 60
+  loerdag: 120
+  soendag: 120
+schema:
+  app_url: url
+  robot_key: password
+  meta_konto_id: match(^[0-9]*$)
+  mandag: int(15,1425)
+  tirsdag: int(15,1425)
+  onsdag: int(15,1425)
+  torsdag: int(15,1425)
+  fredag: int(15,1425)
+  loerdag: int(15,1425)
+  soendag: int(15,1425)
