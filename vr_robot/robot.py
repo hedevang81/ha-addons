@@ -304,17 +304,40 @@ async def h_nulstil(req):
     raise web.HTTPFound((req.headers.get("X-Ingress-Path", "") or "") + "/")
 
 
+async def h_diag(req):
+    ud = []
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 5900), 5)
+        ud.append("banner: " + repr(await asyncio.wait_for(r.read(32), 5)))
+        w.close()
+    except Exception as e:
+        ud.append(f"vnc-fejl: {type(e).__name__}: {e}")
+    try:
+        ud.append(open("/tmp/x11vnc.log").read()[-3000:])
+    except Exception as e:
+        ud.append(f"ingen x11vnc-log: {e}")
+    return web.Response(text="\n".join(ud))
+
+
 async def h_ws(req):
     ws = web.WebSocketResponse(protocols=("binary",), max_msg_size=0)
     await ws.prepare(req)
-    r, w = await asyncio.open_connection("127.0.0.1", 5900)
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", 5900), 5)
+    except Exception as e:
+        robot.noter(f"VNC kunne ikke nås: {e}")
+        await ws.close()
+        return ws
 
     async def til_ws():
-        while True:
-            d = await r.read(65536)
-            if not d:
-                break
-            await ws.send_bytes(d)
+        try:
+            while True:
+                d = await r.read(65536)
+                if not d:
+                    break
+                await ws.send_bytes(d)
+        except Exception as e:
+            robot.noter(f"VNC→browser stoppede: {e}")
 
     t = asyncio.create_task(til_ws())
     async for m in ws:
@@ -335,6 +358,7 @@ async def main():
     app.router.add_get("/login", h_login)
     app.router.add_post("/nulstil", h_nulstil)
     app.router.add_get("/websockify", h_ws)
+    app.router.add_get("/diag", h_diag)
     app.router.add_static("/novnc", NOVNC)
     run = web.AppRunner(app)
     await run.setup()
