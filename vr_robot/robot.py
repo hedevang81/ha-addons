@@ -352,7 +352,10 @@ async def h_tekst(req):
         await robot.page.wait_for_timeout(int(req.query.get("vent", "5000")))
         t = await robot.page.evaluate("() => document.body.innerText")
         links = await robot.page.evaluate("() => [...document.querySelectorAll('a[href]')].map(a => a.href).filter(h => h.includes('family')).slice(0, 80)")
-    return web.json_response({"url": robot.page.url, "tekst": t[:20000], "links": links})
+        aria = await robot.page.evaluate("""() => [...document.querySelectorAll('[aria-label],svg title,[role=img],[data-tooltip],rect,path[aria-label]')]
+            .map(e => (e.tagName + '|' + (e.getAttribute('aria-label') || e.textContent || '') + '|' + (e.getAttribute('height') || '')).slice(0, 160))
+            .filter(x => x.split('|')[1].trim()).slice(0, 300)""")
+    return web.json_response({"url": robot.page.url, "tekst": t[:20000], "links": links, "aria": aria})
 
 
 async def h_nulstil(req):
