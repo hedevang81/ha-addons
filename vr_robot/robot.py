@@ -9,6 +9,7 @@ import datetime as dt
 import html
 import json
 import os
+import time
 import traceback
 from zoneinfo import ZoneInfo
 
@@ -28,12 +29,17 @@ AFTALE = [int(OPT[k]) for k in NOEGLER]
 TC = f"https://familycenter.meta.com/accounts/{KONTO}/time_controls/?account_type=VR"
 DL = f"https://familycenter.meta.com/accounts/{KONTO}/screentime_daily_limits/?account_type=VR"
 STATE = "/data/state.json"
+ST = f"https://familycenter.meta.com/accounts_v2/{KONTO}/screentime/?account_type=VR"
 MS = "https://account.microsoft.com/family/"
 TILLADT = ("familycenter.meta.com", "account.microsoft.com", "family.microsoft.com")
 
 
 class LoginMangler(Exception):
     pass
+
+
+def time_now():
+    return int(time.time())
 
 
 def nu():
@@ -66,6 +72,13 @@ def etiket(minutter: int) -> str:
     return " ".join(dele)
 
 
+def minutter_af(t: str) -> int:
+    """'5 t. 14 min.' → 314, '1 t.' → 60, '11 min.' → 11"""
+    import re
+    m = re.search(r"(\d+)\s*t\b", t); n = re.search(r"(\d+)\s*min", t)
+    return (int(m.group(1)) * 60 if m else 0) + (int(n.group(1)) if n else 0)
+
+
 class Robot:
     def __init__(self):
         self.ctx = None
@@ -74,6 +87,8 @@ class Robot:
         self.status = "starter"
         self.tekst = ""
         self.log = []
+        self.forbrug = {}       # {dato: {enhed: minutter}} – sendes til familieappen
+        self.forbrug_t = 0
 
     def noter(self, t):
         self.log.append(f"{nu():%d/%m %H.%M.%S} {t}")
@@ -213,6 +228,46 @@ class Robot:
                 self.noter("Fejl: " + traceback.format_exc()[-600:])
                 return False, "Metas side svarede ikke som ventet. Brug VR-knappen til Familiecenter."
 
+    # ---------- forbrug ----------
+    async def vr_forbrug(self):
+        """Læser Metas søjlediagram (de seneste 7 dage, sidste søjle = i dag)."""
+        p = self.page
+        await p.goto(ST, wait_until="domcontentloaded")
+        await p.wait_for_timeout(5000)
+        await self.cookies_og_konto()
+        if "/screentime/" not in p.url:
+            raise LoginMangler("Robotten er ikke logget ind på Meta.")
+        labels = await p.evaluate("""() => [...document.querySelectorAll('[aria-label]')].map(e => e.getAttribute('aria-label'))
+            .filter(x => /^(Man|Tir|Ons|Tor|Fre|Lør|Søn)\\.,/.test(x))""")
+        if len(labels) < 7:
+            raise RuntimeError(f"Fandt kun {len(labels)} dage i Metas diagram.")
+        labels = labels[-7:]
+        i_dag = nu().date()
+        if not labels[-1].startswith(["Man", "Tir", "Ons", "Tor", "Fre", "Lør", "Søn"][i_dag.weekday()]):
+            raise RuntimeError("Metas sidste søjle er ikke i dag: " + labels[-1])
+        for i, l in enumerate(labels):
+            d = (i_dag - dt.timedelta(days=6 - i)).isoformat()
+            self.forbrug.setdefault(d, {})["VR"] = minutter_af(l.split(",", 1)[1])
+
+    async def ms_forbrug(self):
+        """Microsoft Family: skærmtid pr. computer (bygges færdig, når robotten er logget ind hos Microsoft)."""
+        return
+
+    async def hent_forbrug(self):
+        await self.vr_forbrug()
+        try:
+            await self.ms_forbrug()
+        except Exception as e:
+            self.noter(f"Microsoft Family: {e}")
+        self.forbrug_t = time_now()
+
+    async def maal(self):
+        """Hvert 15. minut (kl. 6–24): læs forbrug."""
+        while True:
+            if 6 <= nu().hour:
+                await self.koer_sikkert(self.hent_forbrug)
+            await asyncio.sleep(900)
+
     # ---------- løkker ----------
     async def poll(self):
         resultat = None
@@ -223,11 +278,15 @@ class Robot:
                     body = {"status": self.status, "tekst": self.tekst, "i_dag": {"ekstra": s["ekstra"], "rest": s["rest"]}}
                     if resultat:
                         body["resultat"] = resultat
+                    if self.forbrug:
+                        body["forbrug"] = self.forbrug
                     async with http.post(APP, json=body, headers={"X-Robot-Key": KEY}) as r:
                         svar = await r.json(content_type=None)
                         if r.status == 403:
                             self.status, self.tekst = "fejl", "Forkert robot-nøgle"
                     resultat = None
+                    if r.status == 200 and body.get("forbrug") is self.forbrug:
+                        self.forbrug = {}
                     ordre = (svar or {}).get("ordre")
                     if ordre:
                         self.noter(f"Ordre: {ordre}")
@@ -378,7 +437,7 @@ async def main():
     await web.TCPSite(run, "0.0.0.0", 8099).start()
     robot.noter("VR-robotten er startet.")
     if KEY and KONTO:
-        await asyncio.gather(robot.poll(), robot.nat(), robot.tjek())
+        await asyncio.gather(robot.poll(), robot.nat(), robot.tjek(), robot.maal())
     else:
         robot.status, robot.tekst = "fejl", "Mangler robot_key eller meta_konto_id."
         await asyncio.Event().wait()
