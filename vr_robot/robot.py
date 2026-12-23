@@ -102,6 +102,19 @@ class Robot:
             viewport={"width": 1240, "height": 860}, args=["--no-sandbox", "--disable-dev-shm-usage"])
         self.page = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
         self.page.set_default_timeout(20000)
+        self.ctx.on("page", self.ny_fane)
+
+    def ny_fane(self, side):
+        """Åbner en side et nyt vindue (fx Microsofts "Log på"), følger robotten med, så det kan ses og bruges."""
+        side.set_default_timeout(20000)
+        gammel = self.page
+        self.page = side
+        async def luk():
+            try:
+                await gammel.close()
+            except Exception:
+                pass
+        asyncio.get_event_loop().create_task(luk())
 
     # ---------- hjælpere på Metas side ----------
     async def cookies_og_konto(self):
