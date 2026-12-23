@@ -28,6 +28,8 @@ AFTALE = [int(OPT[k]) for k in NOEGLER]
 TC = f"https://familycenter.meta.com/accounts/{KONTO}/time_controls/?account_type=VR"
 DL = f"https://familycenter.meta.com/accounts/{KONTO}/screentime_daily_limits/?account_type=VR"
 STATE = "/data/state.json"
+MS = "https://account.microsoft.com/family/"
+TILLADT = ("familycenter.meta.com", "account.microsoft.com", "family.microsoft.com")
 
 
 class LoginMangler(Exception):
@@ -265,7 +267,7 @@ def side(req, indhold):
 <style>body{{font-family:system-ui;margin:20px;max-width:760px}}a.k,button{{display:inline-block;padding:10px 14px;margin:4px 6px 4px 0;border-radius:10px;border:1px solid #2f6fdf;background:#2f6fdf;color:#fff;text-decoration:none;font-size:15px;cursor:pointer}}
 .s{{background:#fff;color:#2f6fdf}}pre{{background:#f3f4f6;padding:10px;font-size:12px;white-space:pre-wrap}}</style></head><body>
 <h1>🥽 VR-robot</h1>{indhold}
-<p><a class="k" href="{base}/login">Log ind på Meta</a> <a class="k s" href="{base}/">Opdater</a>
+<p><a class="k" href="{base}/login">Log ind på Meta</a> <a class="k" href="{base}/login?mal=ms">Log ind på Microsoft Family</a> <a class="k s" href="{base}/">Opdater</a>
 <form method="post" action="{base}/nulstil" style="display:inline"><button class="s">Sæt tilbage til aftalen nu</button></form></p>
 </body></html>""")
 
@@ -285,14 +287,16 @@ async def h_forside(req):
 
 async def h_login(req):
     base = req.headers.get("X-Ingress-Path", "")
+    mal = MS if req.query.get("mal") == "ms" else TC
     async def aaben():
         try:
             async with robot.laas:
-                await robot.page.goto(TC, wait_until="domcontentloaded")
+                await robot.page.goto(mal, wait_until="domcontentloaded")
         except Exception:
             pass
     asyncio.create_task(aaben())
-    return side(req, f"""<p>Log ind på Meta i billedet herunder (din egen konto). <b>Tryk</b> på billedet for at trykke på siden.
+    hvor = "Microsoft Family" if mal == MS else "Meta"
+    return side(req, f"""<p>Log ind på {hvor} i billedet herunder (din egen konto). <b>Tryk</b> på billedet for at trykke på siden.
 Skriv tekst i feltet og tryk <b>Send</b> – den bliver skrevet dér, hvor markøren står på Metas side. Når du ser <b>Tidsstyring</b>, er du færdig: tryk <b>Opdater</b>.
 Det, du skriver, bliver kun sendt videre til Metas side; robotten gemmer det ikke.</p>
 <div style="display:flex;gap:6px;flex-wrap:wrap;margin:8px 0">
@@ -337,6 +341,20 @@ async def h_tast(req):
     return web.Response(text="ok")
 
 
+async def h_tekst(req):
+    """Til opsætning: åbn en side hos Meta/Microsoft og returnér dens tekst (kun de tilladte værter)."""
+    from urllib.parse import urlparse
+    url = req.query.get("url", "")
+    if urlparse(url).hostname not in TILLADT:
+        raise web.HTTPForbidden(text="Ikke tilladt")
+    async with robot.laas:
+        await robot.page.goto(url, wait_until="domcontentloaded")
+        await robot.page.wait_for_timeout(int(req.query.get("vent", "5000")))
+        t = await robot.page.evaluate("() => document.body.innerText")
+        links = await robot.page.evaluate("() => [...document.querySelectorAll('a[href]')].map(a => a.href).filter(h => h.includes('family')).slice(0, 80)")
+    return web.json_response({"url": robot.page.url, "tekst": t[:20000], "links": links})
+
+
 async def h_nulstil(req):
     asyncio.create_task(robot.koer_sikkert(robot.nulstil))
     raise web.HTTPFound((req.headers.get("X-Ingress-Path", "") or "") + "/")
@@ -351,6 +369,7 @@ async def main():
     app.router.add_get("/skaerm.jpg", h_skaerm)
     app.router.add_post("/klik", h_klik)
     app.router.add_post("/tast", h_tast)
+    app.router.add_get("/tekst", h_tekst)
     run = web.AppRunner(app)
     await run.setup()
     await web.TCPSite(run, "0.0.0.0", 8099).start()
