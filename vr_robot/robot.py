@@ -89,6 +89,7 @@ class Robot:
         self.log = []
         self.forbrug = {}       # {dato: {enhed: minutter}} – sendes til familieappen
         self.forbrug_t = 0
+        self.login_til = 0     # mens nogen logger ind, rører baggrundsopgaverne ikke browseren
 
     def noter(self, t):
         self.log.append(f"{nu():%d/%m %H.%M.%S} {t}")
@@ -227,6 +228,8 @@ class Robot:
         self.noter("Grænsen er sat tilbage til aftalen.")
 
     async def koer_sikkert(self, fn, *a):
+        while time_now() < self.login_til:
+            await asyncio.sleep(10)
         async with self.laas:
             try:
                 await fn(*a)
@@ -360,6 +363,7 @@ async def h_forside(req):
 async def h_login(req):
     base = req.headers.get("X-Ingress-Path", "")
     mal = MS if req.query.get("mal") == "ms" else TC
+    robot.login_til = time_now() + 900
     async def aaben():
         try:
             async with robot.laas:
@@ -398,6 +402,7 @@ async def h_skaerm(req):
 
 
 async def h_klik(req):
+    robot.login_til = max(robot.login_til, time_now() + 600)
     d = await req.json()
     vp = robot.page.viewport_size or {"width": 1240, "height": 860}
     await robot.page.mouse.click(float(d["x"]) * vp["width"], float(d["y"]) * vp["height"])
@@ -405,7 +410,16 @@ async def h_klik(req):
 
 
 async def h_tast(req):
+    robot.login_til = max(robot.login_til, time_now() + 600)
     d = await req.json()
+    # står markøren ikke i et felt, så brug det første synlige tekstfelt på siden
+    try:
+        await robot.page.evaluate("""() => { const a = document.activeElement;
+          if (a && /^(INPUT|TEXTAREA)$/.test(a.tagName)) return;
+          const f = [...document.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=radio]):not([type=submit]),textarea')]
+            .find(e => e.offsetParent !== null && !e.disabled); if (f) f.focus(); }""")
+    except Exception:
+        pass
     if d.get("tast") in ("Enter", "Tab", "Backspace"):
         await robot.page.keyboard.press(d["tast"])
     elif d.get("tekst"):
